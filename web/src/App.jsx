@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   ArrowUpCircle,
   Gauge,
   Github,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import AppLogo from "@/components/AppLogo";
 import pkg from "../../package.json";
+import { HomePage } from "@/pages/HomePage";
 import { PricesPage } from "@/pages/PricesPage";
 import QuotaDetailsPage from "@/pages/QuotaDetailsPage";
 import SyncSettingsPage from "@/pages/SyncSettingsPage";
@@ -195,8 +197,21 @@ export default function App() {
       if (p.startsWith("/quota")) return "quota";
       if (p.startsWith("/prices")) return "prices";
       if (p.startsWith("/sync")) return "sync";
+      if (p.startsWith("/usage")) return "usage";
     }
-    return localStorage.getItem("kcd_page") || "usage";
+    // 旧版默认页是"总览"(kcd_page="usage");一次性迁移到新首页,
+    // 迁移后用户显式选择的总览会被保留。
+    const stored = localStorage.getItem("kcd_page");
+    const migrated = localStorage.getItem("kcd_page_migrated") === "1";
+    if (!migrated) {
+      try {
+        localStorage.setItem("kcd_page_migrated", "1");
+      } catch {
+        /* ignore */
+      }
+      return stored && stored !== "usage" ? stored : "home";
+    }
+    return stored || "home";
   });
   const rangeReady = useRef(false);
   const loadingRef = useRef(false);
@@ -214,7 +229,7 @@ export default function App() {
     setPage(next);
     localStorage.setItem("kcd_page", next);
     if (typeof window !== "undefined") {
-      const path = next === "quota" ? "/quota" : next === "prices" ? "/prices" : next === "sync" ? "/sync" : "/";
+      const path = next === "quota" ? "/quota" : next === "prices" ? "/prices" : next === "sync" ? "/sync" : next === "usage" ? "/usage" : "/";
       window.history.replaceState({}, "", path);
     }
   };
@@ -845,6 +860,15 @@ export default function App() {
           <div className="flex items-center rounded-lg border border-border bg-secondary/50 p-1">
             <Button
               size="sm"
+              variant={page === "home" ? "default" : "ghost"}
+              className="gap-1.5"
+              onClick={() => goPage("home")}
+            >
+              <Activity className="h-3.5 w-3.5" aria-hidden />
+              {t("navHome")}
+            </Button>
+            <Button
+              size="sm"
               variant={page === "usage" ? "default" : "ghost"}
               className="gap-1.5"
               onClick={() => goPage("usage")}
@@ -913,11 +937,11 @@ export default function App() {
           >
             <Github className="h-4 w-4" aria-hidden />
           </Button>
-          {page === "usage" ? (
+          {page === "usage" || page === "home" ? (
             <Button
               onClick={() => {
                 setQuotaRefreshSignal((value) => value + 1);
-                loadSummary({ refresh: true });
+                if (page === "usage") loadSummary({ refresh: true });
               }}
               disabled={refreshing}
               aria-busy={refreshing}
@@ -958,6 +982,10 @@ export default function App() {
         <div className="mb-5 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
           {error}
         </div>
+      ) : null}
+
+      {page === "home" ? (
+        <HomePage t={t} locale={locale} moneyCfg={moneyCfg} quotaRefreshSignal={quotaRefreshSignal} />
       ) : null}
 
       {page === "quota" ? <QuotaDetailsPage t={t} locale={locale} onSettingsChanged={applySavedSettings} /> : null}

@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 
-const { mergePeerUsage, mergePeerWorkspaces } = require("../src/server");
+const { mergePeerUsage, mergePeerWorkspaces } = require("../src/usage-merge");
 
 const localResult = () => ({
   totals: {
@@ -37,7 +37,7 @@ const localResult = () => ({
     },
   ],
   daily: [{ date: "2026-11-04", requests: 161, inputOther: 5_430_000, output: 67_000, inputCacheRead: 32_270_000, inputCacheCreation: 0, costCny: 50.12, credits: 0, totalTokens: 37_767_000 }],
-  hourly: [{ hour: 16, requests: 150, totalTokens: 37_000_000 }],
+  hourly: [{ hour: 10, day: "2026-11-04", label: "11-04 10:00", requests: 150, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, credits: 0, totalTokens: 37_000_000 }],
   workspaces: [{ workspaceKey: "ws1", workspaceName: "d:/proj", requests: 161, totalTokens: 37_767_000, inputOther: 5_430_000, output: 67_000, inputCacheRead: 32_270_000, inputCacheCreation: 0, credits: 0 }],
 });
 
@@ -256,4 +256,43 @@ test("mergePeerWorkspaces: 缓存命中率排除 output 与 cacheCreation 误记
     }),
   ]);
   assert.equal(result.workspaces[0].cacheHitRate, 0.9);
+});
+
+test("mergePeerUsage: 滚动窗口下对端请求记录按本地小时并入 hourly/hourlyByTool", () => {
+  const result = localResult();
+  result.hourlyByTool = { labels: ["11-04 10:00"], series: [{ key: "kimi-code", values: [1_000_000], valuesCost: [1.5] }] };
+  const now = new Date(2026, 10, 4, 10).getTime();
+  const sinceMs = now - 24 * 3600_000; // 覆盖 11-03 10:00 起
+  const merged = mergePeerUsage(result, [
+    peerRecord({ time: new Date(2026, 10, 4, 10).getTime(), requests: 1, inputOther: 100, output: 50, inputCacheRead: 200, inputCacheCreation: 25, costCny: 0.4, session: "s-a" }),
+    peerRecord({ tool: "codex", model: "gpt-6", modelResolved: "gpt-6", time: new Date(2026, 10, 4, 9).getTime(), requests: 1, inputOther: 10, output: 5, inputCacheRead: 20, inputCacheCreation: 0, costCny: 0.2, session: "s-b" }),
+  ], {
+    device: "all",
+    sinceMs,
+    tool: "all",
+    workspace: "all",
+    model: "all",
+    resolved: "all",
+  });
+  assert.ok(merged, "merge happened");
+  // hourly: 本机 10:00 + 对端 10:00 合并,对端独有 09:00 补行,按时间排序
+  assert.deepStrictEqual(result.hourly.map((h) => h.label), ["11-04 09:00", "11-04 10:00"]);
+  const h10 = result.hourly.find((h) => h.label === "11-04 10:00");
+  assert.strictEqual(h10.totalTokens, 37_000_000 + 375, "peer hour merged into existing row");
+  const h9 = result.hourly.find((h) => h.label === "11-04 09:00");
+  assert.strictEqual(h9.totalTokens, 35, "peer-only hour appended");
+  // hourlyByTool: 轴 = 合并后的 labels,对端 codex 补新系列
+  assert.deepStrictEqual(result.hourlyByTool.labels, ["11-04 09:00", "11-04 10:00"]);
+  const byKey = new Map(result.hourlyByTool.series.map((s) => [s.key, s]));
+  const kimi = byKey.get("kimi-code");
+  assert.deepStrictEqual(kimi.values, [0, 1_000_000], "kimi values aligned to merged labels");
+  const claude = byKey.get("claude");
+  assert.deepStrictEqual(claude.values, [0, 375], "claude peer merged into existing label");
+  const codex = byKey.get("codex");
+  assert.deepStrictEqual(codex.values, [35, 0], "codex peer series present");
+  assert.deepStrictEqual(codex.valuesCost, [0.2, 0], "codex hourly cost present");
+  // dailyByTool 重建不得丢 valuesCost(费用模式折线图依赖它)
+  const daySeries = new Map(result.dailyByTool.series.map((x) => [x.key, x]));
+  assert.ok(daySeries.get("codex").valuesCost.length === result.dailyByTool.dates.length, "daily valuesCost kept after rebuild");
+  assert.ok(daySeries.get("codex").valuesCost.some((v) => v > 0), "daily valuesCost has peer cost");
 });

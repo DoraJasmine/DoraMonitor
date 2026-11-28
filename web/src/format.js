@@ -12,6 +12,24 @@ export function fmtTokens(n) {
   return String(Math.round(v));
 }
 
+/** T3Code-style compact tokens: 3 significant digits, no decimals — 625M, 41.6M, 2.40M */
+export function fmtTokensCompact(n) {
+  const v = Number(n) || 0;
+  if (v >= 1e9) {
+    const b = v / 1e9;
+    return (b >= 100 ? Math.round(b) : b >= 10 ? b.toFixed(0) : b.toFixed(1)) + "B";
+  }
+  if (v >= 1e6) {
+    const m = v / 1e6;
+    return (m >= 100 ? Math.round(m) : m >= 10 ? m.toFixed(1) : m.toFixed(2)) + "M";
+  }
+  if (v >= 1e3) {
+    const k = v / 1e3;
+    return (k >= 100 ? Math.round(k) : k >= 10 ? k.toFixed(0) : k.toFixed(1)) + "K";
+  }
+  return String(Math.round(v));
+}
+
 export function fmtUsd(n) {
   const v = Number(n) || 0;
   if (v === 0) return "$0.00";

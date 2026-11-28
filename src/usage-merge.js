@@ -1,0 +1,322 @@
+/**
+ * 对端用量合并 —— 数据整理层。
+ *
+ * 分层约定:采集/存储/整理在 store/buckets/aggregate 与本模块,
+ * server.js 只做路由编排与显示货币转换,前端只做展示。
+ * 对端数据不在 SQLite 行存里(来自同步摘要的服务进程内存缓存),
+ * 因此合并逻辑独立于 store.js 放在这里,消费 store 的查询结果骨架。
+ */
+
+const { dayKey } = require("./aggregate");
+
+function usageHitRate(t) {
+  const denom = (t.inputOther || 0) + (t.inputCacheRead || 0) + (t.inputCacheCreation || 0);
+  return denom > 0 ? (t.inputCacheRead || 0) / denom : 0;
+}
+
+function peerMatchesResolved(record, resolved) {
+  if (!resolved || resolved === "all") return true;
+  if (record.modelResolved === resolved || record.priceId === resolved || record.model === resolved) return true;
+  const { resolveModelIdentity } = require("./model-identity");
+  if (resolveModelIdentity(record.model).pricingKey === resolved) return true;
+  const { matchRow } = require("./pricing");
+  const row = matchRow(record.model);
+  return Boolean(row && row.id === resolved);
+}
+
+/**
+ * 把对端设备(同步摘要,日/model 粒度)并进当日/模型查询结果。
+ * 对端只同步到天:合并 totals/daily/tools/dailyByTool/models/sessions;
+ * 滚动窗口(sinceMs,如 24h)内对端请求级记录带真实时间戳,额外按本地
+ * 小时分桶并入 hourly/hourlyByTool,保证排行榜与折线图同口径。
+ * sinceMs 也用于按记录时间过滤;对端按 std 档估算缓存节省。
+ */
+function mergePeerUsage(result, records, { device, startDay, endDay, sinceMs, tool, workspace, model, resolved, fxRate, customPrices }) {
+  if (!result || (workspace && workspace !== "all")) return null;
+  const rows = records.filter((r) => {
+    if (device !== "all" && r.device !== device) return false;
+    if (sinceMs && Number(r.time || 0) < sinceMs) return false;
+    const day = dayKey(r.time);
+    if (startDay && day < startDay) return false;
+    if (endDay && day > endDay) return false;
+    if (tool !== "all" && r.tool !== tool) return false;
+    if (model !== "all" && r.model !== model && r.modelResolved !== model) return false;
+    if (resolved && resolved !== "all" && !peerMatchesResolved(r, resolved)) return false;
+    return true;
+  });
+  if (!rows.length) return null;
+
+  const zero = () => ({ requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, credits: 0, totalTokens: 0, cacheSavedCny: 0 });
+  const hitRate = usageHitRate;
+  // 对端记录不带计价档位,按标准档估算缓存节省(仅影响分时计价类模型)。
+  const { priceForCell } = require("./pricing");
+  const savedFor = (r) => {
+    const price = priceForCell(r.modelResolved || r.model, "std", { fxRate, customPrices });
+    if (!price || !Number.isFinite(price.input) || !Number.isFinite(price.cacheHit)) return 0;
+    const saved = ((r.inputCacheRead || 0) * (price.input - price.cacheHit)) / 1e6;
+    return saved > 0 ? saved : 0;
+  };
+
+  const acc = zero();
+  const devices = new Set();
+  const sessionsByTool = new Map();
+  const byDay = new Map();
+  const byModel = new Map();
+  const byTool = new Map();
+  const byToolDay = new Map();
+  const byHourPeer = new Map();
+  const byToolHourPeer = new Map();
+
+  for (const r of rows) {
+    const requests = Number.isFinite(Number(r.requests)) ? Number(r.requests) : 1;
+    const tokens = (r.inputOther || 0) + (r.output || 0) + (r.inputCacheRead || 0) + (r.inputCacheCreation || 0);
+    const saved = savedFor(r);
+    const add = (target) => {
+      target.requests += requests;
+      target.inputOther += r.inputOther || 0;
+      target.output += r.output || 0;
+      target.inputCacheRead += r.inputCacheRead || 0;
+      target.inputCacheCreation += r.inputCacheCreation || 0;
+      target.costCny += r.costCny || 0;
+      target.cacheSavedCny = (target.cacheSavedCny || 0) + saved;
+      target.credits += r.credits || 0;
+      target.totalTokens += tokens;
+    };
+    add(acc);
+    devices.add(r.device);
+    if (r.session) {
+      if (!sessionsByTool.has(r.tool)) sessionsByTool.set(r.tool, new Set());
+      sessionsByTool.get(r.tool).add(String(r.session));
+    }
+
+    const day = dayKey(r.time);
+    if (!byDay.has(day)) byDay.set(day, zero());
+    add(byDay.get(day));
+
+    if (!byTool.has(r.tool)) byTool.set(r.tool, zero());
+    add(byTool.get(r.tool));
+    const tk = `${r.tool}\u0000${day}`;
+    if (!byToolDay.has(tk)) byToolDay.set(tk, zero());
+    add(byToolDay.get(tk));
+
+    // 滚动窗口内按本地小时分桶(与 store 的 day+hour 单元同构)
+    if (sinceMs) {
+      const hh = String(new Date(Number(r.time) || 0).getHours()).padStart(2, "0");
+      const hk = `${day}\u0000${hh}`;
+      if (!byHourPeer.has(hk)) byHourPeer.set(hk, zero());
+      add(byHourPeer.get(hk));
+      const thk = `${r.tool}\u0000${day}\u0000${hh}`;
+      if (!byToolHourPeer.has(thk)) byToolHourPeer.set(thk, zero());
+      add(byToolHourPeer.get(thk));
+    }
+
+    const mk = `${r.tool}\u0000${r.model}`;
+    if (!byModel.has(mk)) {
+      byModel.set(mk, {
+        model: r.model,
+        modelDisplay: r.modelDisplay || r.model,
+        modelResolved: r.modelResolved || r.model,
+        tool: r.tool,
+        priceId: r.priceId || null,
+        costEstimated: Boolean(r.costEstimated),
+        estReq: 0,
+        ...zero(),
+      });
+    }
+    add(byModel.get(mk));
+  }
+
+  for (const key of Object.keys(acc)) result.totals[key] = (result.totals[key] || 0) + acc[key];
+  result.totals.cacheHitRate = hitRate(result.totals);
+
+  const dailyMap = new Map((result.daily || []).map((row) => [row.date, row]));
+  for (const [date, t] of byDay) {
+    const row = dailyMap.get(date) || { date, ...zero() };
+    for (const key of Object.keys(zero())) row[key] = (row[key] || 0) + t[key];
+    row.cacheHitRate = hitRate(row);
+    dailyMap.set(date, row);
+  }
+  result.daily = [...dailyMap.values()].sort((a, b) => (a.date < b.date ? -1 : 1));
+
+  // 按工具行 + 连续日期的每工具日序列(与 store 路径同构),label/color 由响应层补。
+  const toolMap = new Map((result.tools || []).map((row) => [row.tool, row]));
+  for (const [id, t] of byTool) {
+    const row = toolMap.get(id);
+    if (!row) {
+      t.tool = id;
+      t.cacheHitRate = hitRate(t);
+      toolMap.set(id, t);
+      continue;
+    }
+    for (const key of Object.keys(zero())) row[key] = (row[key] || 0) + t[key];
+    row.cacheHitRate = hitRate(row);
+  }
+  result.tools = [...toolMap.values()].sort((a, b) => b.totalTokens - a.totalTokens);
+
+  const dbt = result.dailyByTool || { dates: [], totals: [], series: [] };
+  const valueMap = new Map(dbt.series.map((s) => [s.key, new Map(dbt.dates.map((date, i) => [date, s.values[i] || 0]))]));
+  // 费用序列与本机 tokens 序列同轴,合并时同步累加,重建时不能丢
+  const costMap = new Map(dbt.series.map((s) => [s.key, new Map(dbt.dates.map((date, i) => [date, (s.valuesCost || [])[i] || 0]))]));
+  const totalsMap = new Map(dbt.dates.map((date, i) => [date, dbt.totals[i] || { date, totalTokens: 0, costCny: 0, requests: 0 }]));
+  for (const [date, t] of byDay) {
+    if (!totalsMap.has(date)) totalsMap.set(date, { date, totalTokens: 0, costCny: 0, requests: 0 });
+    const row = totalsMap.get(date);
+    row.totalTokens += t.totalTokens;
+    row.costCny += t.costCny;
+    row.requests += t.requests;
+  }
+  for (const [tk, t] of byToolDay) {
+    const [id, date] = tk.split("\u0000");
+    if (!valueMap.has(id)) valueMap.set(id, new Map());
+    if (!costMap.has(id)) costMap.set(id, new Map());
+    const m = valueMap.get(id);
+    m.set(date, (m.get(date) || 0) + t.totalTokens);
+    costMap.get(id).set(date, (costMap.get(id).get(date) || 0) + t.costCny);
+  }
+  const mergedDates = [...totalsMap.keys()].sort();
+  result.dailyByTool = {
+    dates: mergedDates,
+    totals: mergedDates.map((date) => totalsMap.get(date)),
+    series: [...valueMap.entries()].map(([key, m]) => ({
+      key,
+      values: mergedDates.map((date) => m.get(date) || 0),
+      valuesCost: mergedDates.map((date) => (costMap.get(key) || new Map()).get(date) || 0),
+    })),
+  };
+
+  // 滚动窗口:对端小时桶并入 hourly(对端独有的小时补行,再按时间排序)
+  if (sinceMs && byHourPeer.size) {
+    result.hourly = result.hourly || [];
+    const rowByLabel = new Map(result.hourly.map((row) => [row.label, row]));
+    for (const [hk, t] of byHourPeer) {
+      const [d, hh] = hk.split("\u0000");
+      const label = `${d.slice(5)} ${hh}:00`;
+      const row = rowByLabel.get(label);
+      if (row) {
+        for (const key of Object.keys(zero())) row[key] = (row[key] || 0) + t[key];
+        row.cacheHitRate = hitRate(row);
+      } else {
+        const nr = { hour: Number(hh), day: d, label, ...t, cacheHitRate: hitRate(t) };
+        rowByLabel.set(label, nr);
+        result.hourly.push(nr);
+      }
+    }
+    result.hourly.sort((a, b) => {
+      const ka = `${a.day || ""} ${String(a.hour).padStart(2, "0")}`;
+      const kb = `${b.day || ""} ${String(b.hour).padStart(2, "0")}`;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+  }
+
+  // 滚动窗口:hourlyByTool 以合并后的 hourly labels 为轴重建(含对端)
+  if (sinceMs && byToolHourPeer.size) {
+    const labels = (result.hourly || []).map((h) => h.label);
+    const hbt = result.hourlyByTool || { labels: [], series: [] };
+    const map = new Map();
+    for (const s of hbt.series || []) {
+      map.set(s.key, {
+        tokens: new Map((hbt.labels || []).map((l, i) => [l, s.values[i] || 0])),
+        cost: new Map((hbt.labels || []).map((l, i) => [l, (s.valuesCost || [])[i] || 0])),
+      });
+    }
+    for (const [thk, t] of byToolHourPeer) {
+      const [id, d, hh] = thk.split("\u0000");
+      const label = `${d.slice(5)} ${hh}:00`;
+      if (!map.has(id)) map.set(id, { tokens: new Map(), cost: new Map() });
+      const mm = map.get(id);
+      mm.tokens.set(label, (mm.tokens.get(label) || 0) + t.totalTokens);
+      mm.cost.set(label, (mm.cost.get(label) || 0) + t.costCny);
+    }
+    result.hourlyByTool = {
+      labels,
+      series: [...map.entries()].map(([key, mm]) => ({
+        key,
+        values: labels.map((l) => mm.tokens.get(l) || 0),
+        valuesCost: labels.map((l) => mm.cost.get(l) || 0),
+      })),
+    };
+  }
+
+  // 会话数:对端请求级记录带 session id(仅请求窗口内,近似值)。
+  if (sessionsByTool.size) {
+    result.sessions = result.sessions || { total: 0, byTool: {} };
+    for (const [id, set] of sessionsByTool) {
+      result.sessions.byTool[id] = (result.sessions.byTool[id] || 0) + set.size;
+      result.sessions.total += set.size;
+    }
+  }
+
+  const modelMap = new Map((result.models || []).map((row) => [`${row.tool}\u0000${row.model}`, row]));
+  for (const [mk, t] of byModel) {
+    const row = modelMap.get(mk);
+    if (!row) {
+      t.cacheHitRate = hitRate(t);
+      modelMap.set(mk, t);
+      continue;
+    }
+    for (const key of ["requests", "inputOther", "output", "inputCacheRead", "inputCacheCreation", "costCny", "credits", "totalTokens", "estReq", "cacheSavedCny"]) {
+      row[key] = (row[key] || 0) + (t[key] || 0);
+    }
+    row.cacheHitRate = hitRate(row);
+    if (t.costEstimated) row.costEstimated = true;
+    if (!row.priceId && t.priceId) row.priceId = t.priceId;
+  }
+  result.models = [...modelMap.values()].sort((a, b) => b.totalTokens - a.totalTokens);
+
+  return { devices: [...devices].sort(), totals: acc };
+}
+
+/**
+ * 合并对端的工作区日汇总。对端工作区键是加盐哈希,若本机存在同名
+ * 工作区(同一路径)则并入同一行,否则作为独立行追加。
+ * 返回参与合并的设备名数组;无数据返回 null。
+ */
+function mergePeerWorkspaces(result, rows) {
+  if (!rows || !rows.length || !Array.isArray(result.workspaces)) return null;
+  const byName = new Map();
+  for (const w of result.workspaces) {
+    if (w.workspaceName) byName.set(w.workspaceName, w);
+  }
+  const devices = new Set();
+  let merged = false;
+  for (const row of rows) {
+    const tokens = Number(row.totalTokens) || 0;
+    const requests = Number(row.requests) || 0;
+    if (!tokens && !requests) continue;
+    for (const d of row.devices || []) devices.add(d);
+    const name = row.workspaceName || null;
+    let target = name ? byName.get(name) : null;
+    if (!target) {
+      target = {
+        workspaceKey: row.workspaceKey,
+        workspaceName: name || `对端工作区 ${String(row.workspaceKey || "").slice(-8)}`,
+        requests: 0,
+        totalTokens: 0,
+        inputOther: 0,
+        output: 0,
+        inputCacheRead: 0,
+        inputCacheCreation: 0,
+        credits: 0,
+        tools: [],
+      };
+      result.workspaces.push(target);
+      if (name) byName.set(name, target);
+    }
+    target.requests += requests;
+    target.totalTokens += tokens;
+    target.credits += Number(row.credits) || 0;
+    for (const c of Object.values(row.daily || {})) {
+      target.inputOther += Number(c.i) || 0;
+      target.output += Number(c.o) || 0;
+      target.inputCacheRead += Number(c.cr) || 0;
+      target.inputCacheCreation += Number(c.cc) || 0;
+    }
+    target.cacheHitRate = usageHitRate(target);
+    merged = true;
+  }
+  if (!merged) return null;
+  result.workspaces.sort((a, b) => b.totalTokens - a.totalTokens);
+  return [...devices].sort();
+}
+
+module.exports = { mergePeerUsage, mergePeerWorkspaces, usageHitRate, peerMatchesResolved };

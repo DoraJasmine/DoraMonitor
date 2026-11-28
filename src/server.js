@@ -53,6 +53,7 @@ const { loadSettings, saveSettings, toDisplay } = require("./settings");
 const { runSync, peerRecordsCached, syncEnabled, syncConfigured, readSyncState, loadCachedPeers, peerWorkspaceSummaries } = require("./sync");
 const { runBridge, bridgeStatus } = require("./ccswitch-bridge");
 const { toolMeta } = require("./tools/base");
+const { mergePeerUsage, mergePeerWorkspaces } = require("./usage-merge");
 const { detectLocale, messages } = require("./i18n");
 const {
   listSessions,
@@ -595,9 +596,14 @@ async function handleApi(req, res, url, cliHome, bindHost = DEFAULT_HOST) {
     return days ? dayKey(nowMs - (days - 1) * 24 * 3600_000) : null;
   }
 
-  /** Attach display-currency `cost` next to each internal `costCny`. */
+  /** Attach display-currency `cost` next to each internal `costCny`, plus the
+   *  display-currency cache-savings figure the usage homepage renders. */
   function displayUsageCosts(result, settings) {
-    const conv = (row) => ({ ...row, cost: toDisplay(row.costCny, settings) });
+    const conv = (row) => ({
+      ...row,
+      cost: toDisplay(row.costCny, settings),
+      cacheSaved: toDisplay(row.cacheSavedCny, settings),
+    });
     return {
       ...result,
       totals: conv(result.totals),
@@ -606,7 +612,27 @@ async function handleApi(req, res, url, cliHome, bindHost = DEFAULT_HOST) {
         : undefined,
       daily: (result.daily || []).map(conv),
       hourly: (result.hourly || []).map(conv),
+      tools: (result.tools || []).map(conv),
       models: (result.models || []).map(conv),
+      dailyByTool: result.dailyByTool
+        ? {
+            ...result.dailyByTool,
+            totals: (result.dailyByTool.totals || []).map((row) => ({ ...row, cost: toDisplay(row.costCny, settings) })),
+            series: (result.dailyByTool.series || []).map((s) => ({
+              ...s,
+              valuesCost: (s.valuesCost || []).map((v) => toDisplay(v, settings)),
+            })),
+          }
+        : result.dailyByTool,
+      hourlyByTool: result.hourlyByTool
+        ? {
+            ...result.hourlyByTool,
+            series: (result.hourlyByTool.series || []).map((s) => ({
+              ...s,
+              valuesCost: (s.valuesCost || []).map((v) => toDisplay(v, settings)),
+            })),
+          }
+        : result.hourlyByTool,
       workspaces: (result.workspaces || []).map((w) => ({ ...w })),
     };
   }
@@ -628,6 +654,7 @@ async function handleApi(req, res, url, cliHome, bindHost = DEFAULT_HOST) {
     let startDay = null;
     let endDay = null;
     let singleDay = null;
+    let sinceMs = null;
     if (day && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
       singleDay = day;
       startDay = day;
@@ -637,7 +664,14 @@ async function handleApi(req, res, url, cliHome, bindHost = DEFAULT_HOST) {
       endDay = end && /^\d{4}-\d{2}-\d{2}$/.test(end) ? end : dayKey(nowMs);
     } else {
       const range = url.searchParams.get("range") || "30d";
-      startDay = usageStartDay(range, nowMs);
+      if (range === "24h") {
+        // Rolling last-24h window: hour-level cells filtered on record time.
+        sinceMs = nowMs - 24 * 3600_000;
+        startDay = dayKey(sinceMs);
+        endDay = dayKey(nowMs);
+      } else {
+        startDay = usageStartDay(range, nowMs);
+      }
     }
     const deviceParam = url.searchParams.get("device") || "local";
     const includeLocal = deviceParam === "all" || deviceParam === "local";
@@ -650,6 +684,7 @@ async function handleApi(req, res, url, cliHome, bindHost = DEFAULT_HOST) {
           model,
           resolved,
           singleDay,
+          sinceMs,
           perRange: url.searchParams.get("perRange") === "1",
           fxRate: settings.fxRate,
           customPrices: settings.customPrices,
@@ -669,9 +704,13 @@ async function handleApi(req, res, url, cliHome, bindHost = DEFAULT_HOST) {
             credits: 0,
             totalTokens: 0,
             cacheHitRate: 0,
+            cacheSavedCny: 0,
           },
           daily: [],
           hourly: [],
+          dailyByTool: { dates: [], totals: [], series: [] },
+          tools: [],
+          sessions: { total: 0, byTool: {} },
           models: [],
           workspaces: [],
         };
@@ -683,10 +722,13 @@ async function handleApi(req, res, url, cliHome, bindHost = DEFAULT_HOST) {
         device: deviceParam,
         startDay,
         endDay,
+        sinceMs,
         tool,
         workspace,
         model,
         resolved,
+        fxRate: settings.fxRate,
+        customPrices: settings.customPrices,
       });
       const wsDevices =
         model === "all" && workspace === "all" && resolved === "all"
@@ -699,6 +741,23 @@ async function handleApi(req, res, url, cliHome, bindHost = DEFAULT_HOST) {
           workspacesIncluded: Boolean(wsDevices),
         };
       }
+    }
+    // 用量首页的提供方序列:补展示名与官方色(对端合并可能引入新工具 id)。
+    for (const row of result.tools || []) {
+      const meta = toolMeta(row.tool);
+      row.label = meta.label;
+      row.color = meta.color;
+    }
+    const knownSeries = new Set((result.tools || []).map((t) => t.tool));
+    for (const s of (result.dailyByTool && result.dailyByTool.series) || []) {
+      if (!knownSeries.has(s.key)) {
+        knownSeries.add(s.key);
+        const meta = toolMeta(s.key);
+        result.tools.push({ tool: s.key, label: meta.label, color: meta.color, requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, credits: 0, totalTokens: 0, cacheHitRate: 0 });
+      }
+      const meta = toolMeta(s.key);
+      s.label = meta.label;
+      s.color = meta.color;
     }
     return json(res, 200, displayUsageCosts(result, settings));
   }
@@ -927,7 +986,16 @@ async function handleApi(req, res, url, cliHome, bindHost = DEFAULT_HOST) {
   }
 
   if (url.pathname === "/api/tools") {
-    return json(res, 200, { tools: listTools() });
+    // 用量首页的设备/提供方筛选条:轻量元数据,避免为它拉重型 /api/summary。
+    const syncOn = syncEnabled(loadSettings());
+    const peerDevices = syncOn ? [...new Set(peerRecordsCached().map((r) => r.device))] : [];
+    return json(res, 200, {
+      tools: listTools(),
+      devices: [
+        { id: "local", label: "本机", available: true },
+        ...peerDevices.map((d) => ({ id: d, label: d, available: true, peer: true })),
+      ],
+    });
   }
 
   if (url.pathname === "/api/sync" && req.method === "GET") {
@@ -1221,169 +1289,6 @@ function displayCosts(aggregateResult, settings) {
       totals: (aggregateResult.dailyByModel?.totals || []).map((row) => displayCost(row, settings)),
     },
   };
-}
-
-function usageHitRate(t) {
-  const denom = (t.inputOther || 0) + (t.inputCacheRead || 0) + (t.inputCacheCreation || 0);
-  return denom > 0 ? (t.inputCacheRead || 0) / denom : 0;
-}
-
-function peerMatchesResolved(record, resolved) {
-  if (!resolved || resolved === "all") return true;
-  if (record.modelResolved === resolved || record.priceId === resolved || record.model === resolved) return true;
-  const { resolveModelIdentity } = require("./model-identity");
-  if (resolveModelIdentity(record.model).pricingKey === resolved) return true;
-  const { matchRow } = require("./pricing");
-  const row = matchRow(record.model);
-  return Boolean(row && row.id === resolved);
-}
-
-/**
- * 把对端设备(同步摘要,日/model 粒度)并进当日/模型查询结果。
- * 对端只同步到天:合并 totals/daily/models,小时分布与逐请求列表
- * 仍是本机数据,由前端标注说明。
- */
-function mergePeerUsage(result, records, { device, startDay, endDay, tool, workspace, model, resolved }) {
-  if (!result || (workspace && workspace !== "all")) return null;
-  const rows = records.filter((r) => {
-    if (device !== "all" && r.device !== device) return false;
-    const day = dayKey(r.time);
-    if (startDay && day < startDay) return false;
-    if (endDay && day > endDay) return false;
-    if (tool !== "all" && r.tool !== tool) return false;
-    if (model !== "all" && r.model !== model && r.modelResolved !== model) return false;
-    if (resolved && resolved !== "all" && !peerMatchesResolved(r, resolved)) return false;
-    return true;
-  });
-  if (!rows.length) return null;
-
-  const zero = () => ({ requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, credits: 0, totalTokens: 0 });
-  const hitRate = usageHitRate;
-
-  const acc = zero();
-  const devices = new Set();
-  const byDay = new Map();
-  const byModel = new Map();
-
-  for (const r of rows) {
-    const requests = Number.isFinite(Number(r.requests)) ? Number(r.requests) : 1;
-    const tokens = (r.inputOther || 0) + (r.output || 0) + (r.inputCacheRead || 0) + (r.inputCacheCreation || 0);
-    const add = (target) => {
-      target.requests += requests;
-      target.inputOther += r.inputOther || 0;
-      target.output += r.output || 0;
-      target.inputCacheRead += r.inputCacheRead || 0;
-      target.inputCacheCreation += r.inputCacheCreation || 0;
-      target.costCny += r.costCny || 0;
-      target.credits += r.credits || 0;
-      target.totalTokens += tokens;
-    };
-    add(acc);
-    devices.add(r.device);
-
-    const day = dayKey(r.time);
-    if (!byDay.has(day)) byDay.set(day, zero());
-    add(byDay.get(day));
-
-    const mk = `${r.tool}\u0000${r.model}`;
-    if (!byModel.has(mk)) {
-      byModel.set(mk, {
-        model: r.model,
-        modelDisplay: r.modelDisplay || r.model,
-        modelResolved: r.modelResolved || r.model,
-        tool: r.tool,
-        priceId: r.priceId || null,
-        costEstimated: Boolean(r.costEstimated),
-        estReq: 0,
-        ...zero(),
-      });
-    }
-    add(byModel.get(mk));
-  }
-
-  for (const key of Object.keys(acc)) result.totals[key] = (result.totals[key] || 0) + acc[key];
-  result.totals.cacheHitRate = hitRate(result.totals);
-
-  const dailyMap = new Map((result.daily || []).map((row) => [row.date, row]));
-  for (const [date, t] of byDay) {
-    const row = dailyMap.get(date) || { date, ...zero() };
-    for (const key of Object.keys(zero())) row[key] = (row[key] || 0) + t[key];
-    row.cacheHitRate = hitRate(row);
-    dailyMap.set(date, row);
-  }
-  result.daily = [...dailyMap.values()].sort((a, b) => (a.date < b.date ? -1 : 1));
-
-  const modelMap = new Map((result.models || []).map((row) => [`${row.tool}\u0000${row.model}`, row]));
-  for (const [mk, t] of byModel) {
-    const row = modelMap.get(mk);
-    if (!row) {
-      t.cacheHitRate = hitRate(t);
-      modelMap.set(mk, t);
-      continue;
-    }
-    for (const key of ["requests", "inputOther", "output", "inputCacheRead", "inputCacheCreation", "costCny", "credits", "totalTokens", "estReq"]) {
-      row[key] = (row[key] || 0) + (t[key] || 0);
-    }
-    row.cacheHitRate = hitRate(row);
-    if (t.costEstimated) row.costEstimated = true;
-    if (!row.priceId && t.priceId) row.priceId = t.priceId;
-  }
-  result.models = [...modelMap.values()].sort((a, b) => b.totalTokens - a.totalTokens);
-
-  return { devices: [...devices].sort(), totals: acc };
-}
-
-/**
- * 合并对端的工作区日汇总。对端工作区键是加盐哈希,若本机存在同名
- * 工作区(同一路径)则并入同一行,否则作为独立行追加。
- * 返回参与合并的设备名数组;无数据返回 null。
- */
-function mergePeerWorkspaces(result, rows) {
-  if (!rows || !rows.length || !Array.isArray(result.workspaces)) return null;
-  const byName = new Map();
-  for (const w of result.workspaces) {
-    if (w.workspaceName) byName.set(w.workspaceName, w);
-  }
-  const devices = new Set();
-  let merged = false;
-  for (const row of rows) {
-    const tokens = Number(row.totalTokens) || 0;
-    const requests = Number(row.requests) || 0;
-    if (!tokens && !requests) continue;
-    for (const d of row.devices || []) devices.add(d);
-    const name = row.workspaceName || null;
-    let target = name ? byName.get(name) : null;
-    if (!target) {
-      target = {
-        workspaceKey: row.workspaceKey,
-        workspaceName: name || `对端工作区 ${String(row.workspaceKey || "").slice(-8)}`,
-        requests: 0,
-        totalTokens: 0,
-        inputOther: 0,
-        output: 0,
-        inputCacheRead: 0,
-        inputCacheCreation: 0,
-        credits: 0,
-        tools: [],
-      };
-      result.workspaces.push(target);
-      if (name) byName.set(name, target);
-    }
-    target.requests += requests;
-    target.totalTokens += tokens;
-    target.credits += Number(row.credits) || 0;
-    for (const c of Object.values(row.daily || {})) {
-      target.inputOther += Number(c.i) || 0;
-      target.output += Number(c.o) || 0;
-      target.inputCacheRead += Number(c.cr) || 0;
-      target.inputCacheCreation += Number(c.cc) || 0;
-    }
-    target.cacheHitRate = usageHitRate(target);
-    merged = true;
-  }
-  if (!merged) return null;
-  result.workspaces.sort((a, b) => b.totalTokens - a.totalTokens);
-  return [...devices].sort();
 }
 
 function createServer(cliHome, bindHost = DEFAULT_HOST) {

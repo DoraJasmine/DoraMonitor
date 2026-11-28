@@ -36,6 +36,10 @@
         │                      │  内部一律 CNY 账本           │
         ▼                      ▼                            ▼
  ┌──────────────────────────────────────────────────────────────────────┐
+ │  store.js（SQLite 行存） + usage-merge.js（对端合并,数据整理层）         │
+ └──────────────────────────────┬───────────────────────────────────────┘
+                                ▼
+ ┌──────────────────────────────────────────────────────────────────────┐
  │                    server.js  http://127.0.0.1:3847                   │
  │   /api/summary  /api/prices  /api/sessions  /api/config  /api/quota   │
  │   静态托管 dist/（Vite 构建的 React SPA，含 SPA 回退与 gzip）            │
@@ -87,7 +91,8 @@
 | `tools/cursor.js` / `cursor-usage.js` | ~460 | Cursor：DPAPI 解密登录态、`cursor.com` 每日账号用量接口、异步缓存刷新 |
 | `tools/antigravity.js` / `protobuf-lite.js` | ~630 | Antigravity：SQLite 只读/锁库副本、protobuf 解码、App/CLI/WSL 聚合与对端去重 |
 | `aggregate.js` | ~420 | 范围过滤、模型分组、每日趋势（top6+others）、热力图、工具聚合 |
-| `store.js` | ~880 | SQLite 行存端口（`node:sqlite`）：入库、bucketView 适配、usage 查询、逐请求分页、legacy 导入、版本化迁移 |
+| `store.js` | ~880 | SQLite 行存端口（`node:sqlite`）：入库、bucketView 适配、usage 查询（含按工具聚合 / 每工具日序列 / 会话去重 / 缓存节省 / 24h 滚动窗口）、逐请求分页、legacy 导入、版本化迁移 |
+| `usage-merge.js` | ~290 | 对端用量合并（数据整理层）：`mergePeerUsage`/`mergePeerWorkspaces` 把同步摘要的对端数据并入 store 查询骨架（totals/daily/tools/dailyByTool/models/sessions；24h 滚动窗口内请求级记录按本地小时分桶并入 hourly/hourlyByTool，保证排行与折线图同口径）。`server.js` 只做路由编排与显示货币转换，不掺数据整理 |
 | `workspaces.js` | ~150 | 工作区归一化：cwd / kimi `wd_*` → workDir / 未知时回退，别名展示 |
 | `pricing.js` | ~790 | 八张价目表、匹配、峰谷/节假日、长上下文、自定义价、CNY 账本、`cellCostCny` 单一费用计算 |
 | `model-map.js` | ~155 | Kimi 专属：config.toml 别名 + 环境变量模型 → 展示/计价身份 |
@@ -184,6 +189,7 @@
 
 - `/api/summary` 的聚合缓存 key 为 `scannedAt|deviceKey|tool`，一次算齐 4 个
   范围 + 热力图；同时返回 7d/30d/1y 热力图与 7d/30d 趋势数据，超过 32 条整体清空。
+- **总览首页**（`/pages/HomePage.jsx`）单次拉取 `/api/usage/query`（后端一次算齐 tools/dailyByTool/hourlyByTool/sessions/缓存节省，多设备经 `usage-merge.js` 合并），图表用 ResizeObserver 按绘图区实际像素 1:1 绘制，偏好存 localStorage。
 - 前端**不做 summary 轮询**：挂载、切换范围/工具/设备、手动刷新时各拉一次；
   页脚显示"上次扫描 N 前"。额度卡内部有 60s 的本地倒计时 tick。图表范围与首页卡片显示
   偏好持久化在 `settings.dashboard`，切换图表不触发重扫。
@@ -247,9 +253,9 @@ DoraMonitor/
 │  ├─ data/builtin-catalog.json   # models.dev 离线快照
 │  └─ tools/                 # 11 个工具的数据采集器
 ├─ web/                      # 前端源码（Vite root）
-│  ├─ src/App.jsx            # 用量页（SPA 主壳）
-│  ├─ src/pages/             # QuotaDetailsPage / PricesPage / SyncSettingsPage
-│  ├─ src/components/        # DailyBars / Heatmap / QuotaCard + ui/
+│  ├─ src/App.jsx            # SPA 主壳 + 用量页
+│  ├─ src/pages/             # HomePage（总览）/ QuotaDetailsPage / PricesPage / SyncSettingsPage
+│  ├─ src/components/        # DailyBars / Heatmap / QuotaCard + usage/*（总览页图表）+ ui/
 │  ├─ src/lib/backend.js     # HTTP ↔ Tauri 双通道数据层
 │  └─ public-assets/         # favicon
 ├─ dist/                     # 构建产物（随 npm 包分发）

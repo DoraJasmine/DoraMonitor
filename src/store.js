@@ -418,6 +418,7 @@ function cellTotals(cell) {
     inputCacheCreation: cell.cc || 0,
     credits: cell.credits || 0,
     costCny: 0,
+    cacheSavedCny: 0,
     totalTokens: (cell.i || 0) + (cell.o || 0) + (cell.cr || 0) + (cell.cc || 0),
     durMs: cell.dur || 0,
     ftMs: cell.ft || 0,
@@ -433,10 +434,54 @@ function addTotals(target, src) {
   target.inputCacheCreation += src.inputCacheCreation;
   target.credits += src.credits;
   target.costCny += src.costCny;
+  target.cacheSavedCny = (target.cacheSavedCny || 0) + (src.cacheSavedCny || 0);
   target.totalTokens += src.totalTokens;
   target.durMs = (target.durMs || 0) + (src.durMs || 0);
   target.ftMs = (target.ftMs || 0) + (src.ftMs || 0);
   target.latMs = (target.latMs || 0) + (src.latMs || 0);
+}
+
+/** Cache-read savings for one cell in CNY: cached tokens are billed at the
+ *  cache-hit rate instead of the plain input rate. Unknown price → 0. */
+function cacheSavedCny(cell, price) {
+  if (!price || !Number.isFinite(price.input) || !Number.isFinite(price.cacheHit)) return 0;
+  const saved = ((cell.cr || 0) * (price.input - price.cacheHit)) / 1e6;
+  return saved > 0 ? saved : 0;
+}
+
+/** Zero-padded continuous YYYY-MM-DD list from..to (inclusive). Pure string
+ *  math on day keys — no timezone drift since both ends come from dayKey(). */
+function continuousDays(fromDay, toDay) {
+  if (!fromDay || !toDay || fromDay > toDay) return [];
+  const start = Date.parse(`${fromDay}T00:00:00Z`);
+  const end = Date.parse(`${toDay}T00:00:00Z`);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return [];
+  const out = [];
+  for (let ms = start; ms <= end; ms += 86400000) {
+    out.push(new Date(ms).toISOString().slice(0, 10));
+  }
+  return out;
+}
+
+/** Distinct session ids for the shared filters (usage_records only — legacy
+ *  day rows carry no session identity). Sessions span models/rate keys, so
+ *  this runs as its own grouped COUNT(DISTINCT) beside the cell aggregation. */
+function sessionCounts(filters) {
+  const { where, params } = filterSql(filters);
+  const rows = db
+    .prepare(
+      `SELECT tool, COUNT(DISTINCT session) AS n FROM usage_records ${
+        where.length ? "WHERE " + where.join(" AND ") : ""
+      } GROUP BY tool`
+    )
+    .all(...params);
+  const byTool = {};
+  let total = 0;
+  for (const r of rows) {
+    byTool[r.tool] = r.n || 0;
+    total += r.n || 0;
+  }
+  return { total, byTool };
 }
 
 function hitRateOf(t) {
@@ -445,8 +490,10 @@ function hitRateOf(t) {
 }
 
 /** WHERE fragment for the shared filters. `resolvedColumn` selects which
- *  column the resolved filter matches — "pricing_key" for the legacy table. */
-function filterSql({ tool, workspace, model, resolved, startDay, endDay, resolvedColumn = "model_resolved" }) {
+ *  column the resolved filter matches — "pricing_key" for the legacy table.
+ *  `sinceMs` filters record time (epoch ms) for rolling windows (e.g. 24h);
+ *  only valid against usage_records — legacy rows must be skipped. */
+function filterSql({ tool, workspace, model, resolved, startDay, endDay, sinceMs, resolvedColumn = "model_resolved" }) {
   const where = [];
   const params = [];
   if (tool && tool !== "all") {
@@ -460,6 +507,10 @@ function filterSql({ tool, workspace, model, resolved, startDay, endDay, resolve
   if (endDay) {
     where.push("day <= ?");
     params.push(endDay);
+  }
+  if (sinceMs) {
+    where.push("time >= ?");
+    params.push(sinceMs);
   }
   if (workspace && workspace !== "all") {
     where.push("workspace_key = ?");
@@ -479,18 +530,20 @@ function filterSql({ tool, workspace, model, resolved, startDay, endDay, resolve
 /** Cells grouped per (day, tool, model, rate_key) — the shared aggregate base.
  *  Legacy imported rows are included when no workspace filter is set (they
  *  carry no workspace identity), keeping /api/usage/query totals consistent
- *  with the bucketView path that /api/summary consumes. */
-function groupedCells(filters) {
+ *  with the bucketView path that /api/summary consumes.
+ *  `byHour` additionally groups per hour-of-day (usage_records only — legacy
+ *  day rows carry no hour), used for single-day and rolling-24h windows. */
+function groupedCells(filters, { byHour = false } = {}) {
   const { where, params } = filterSql(filters);
-  const select = `SELECT day, tool, model, MAX(model_display) AS model_display, MAX(model_resolved) AS model_resolved,
+  const select = `SELECT day${byHour ? ", hour" : ""}, tool, model, MAX(model_display) AS model_display, MAX(model_resolved) AS model_resolved,
               rate_key, SUM(i) AS i, SUM(o) AS o, SUM(cr) AS cr, SUM(cc) AS cc,
               SUM(cs) AS cs, SUM(cl) AS cl, SUM(req) AS req, SUM(est_req) AS est_req, SUM(credits) AS credits,
               SUM(latency_ms) AS lat, SUM(first_token_ms) AS ft, SUM(duration_ms) AS dur`;
-  const group = `GROUP BY day, tool, model, rate_key`;
+  const group = byHour ? `GROUP BY day, hour, tool, model, rate_key` : `GROUP BY day, tool, model, rate_key`;
   const rows = db
     .prepare(`${select} FROM usage_records ${where.length ? "WHERE " + where.join(" AND ") : ""} ${group}`)
     .all(...params);
-  const legacyOk = !filters.workspace || filters.workspace === "all";
+  const legacyOk = (!filters.workspace || filters.workspace === "all") && !filters.sinceMs;
   if (legacyOk) {
     const legacyFilter = filterSql({ ...filters, resolvedColumn: "pricing_key" });
     const legacyRows = db
@@ -510,37 +563,47 @@ function groupedCells(filters) {
  * Full aggregate for /api/usage/query — same pricing semantics as
  * aggregateFromBuckets (query-time priceForCell on the resolved key).
  * `singleDay` fills the hourly distribution (FR-11).
+ * `sinceMs` turns the window into a rolling one (e.g. last 24h): cells are
+ * grouped day+hour and filtered on record time; hourly is always filled.
  */
-function usageQuery({ startDay, endDay = null, tool = "all", workspace = "all", model = "all", resolved = "all", singleDay = null, perRange = false, fxRate, customPrices }) {
+function usageQuery({ startDay, endDay = null, tool = "all", workspace = "all", model = "all", resolved = "all", singleDay = null, sinceMs = null, perRange = false, fxRate, customPrices }) {
   if (!open()) return null;
   const { priceFor, cellCost } = priceRows({ fxRate, customPrices });
-  const filters = { tool, workspace, model, resolved, startDay, endDay };
+  const filters = { tool, workspace, model, resolved, startDay, endDay, sinceMs };
 
-  const totals = { requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, credits: 0, totalTokens: 0 };
+  const totals = { requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, credits: 0, totalTokens: 0, cacheSavedCny: 0 };
   const byDay = new Map();
   const byModel = new Map();
   const byWorkspace = new Map();
-  const byHour = singleDay ? new Map() : null;
+  const byTool = new Map();
+  const byToolDay = new Map();
+  const byToolHour = new Map();
+  const byHour = singleDay || sinceMs ? new Map() : null;
 
   const accCell = (groupMap, key, cell, price) => {
     if (!groupMap.has(key)) {
-      groupMap.set(key, { requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, credits: 0, totalTokens: 0 });
+      groupMap.set(key, { requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, credits: 0, totalTokens: 0, cacheSavedCny: 0 });
     }
     const row = groupMap.get(key);
     const priced = cellTotals(cell);
     priced.costCny = cellCost(cell, price);
+    priced.cacheSavedCny = cacheSavedCny(cell, price);
     addTotals(row, priced);
     return row;
   };
 
-  for (const cell of groupedCells(filters)) {
+  const cells = groupedCells(filters, { byHour: Boolean(sinceMs) });
+  for (const cell of cells) {
     const price = priceFor(cell.model_resolved || cell.model, cell.rate_key);
-    addTotals(totals, (() => {
-      const t = cellTotals(cell);
-      t.costCny = cellCost(cell, price);
-      return t;
-    })());
+    const priced = cellTotals(cell);
+    priced.costCny = cellCost(cell, price);
+    priced.cacheSavedCny = cacheSavedCny(cell, price);
+    addTotals(totals, priced);
     accCell(byDay, cell.day, cell, price);
+    accCell(byTool, cell.tool, cell, price);
+    accCell(byToolDay, `${cell.tool}\u0000${cell.day}`, cell, price);
+    if (sinceMs && byHour) accCell(byHour, `${cell.day}\u0000${String(cell.hour).padStart(2, "0")}`, cell, price);
+    if (sinceMs) accCell(byToolHour, `${cell.tool}\u0000${cell.day}\u0000${String(cell.hour).padStart(2, "0")}`, cell, price);
 
     const mk = `${cell.tool}\u0000${cell.model}`;
     if (!byModel.has(mk)) {
@@ -553,13 +616,14 @@ function usageQuery({ startDay, endDay = null, tool = "all", workspace = "all", 
         costEstimated: false,
         estReq: 0,
         credits: 0,
-        requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, totalTokens: 0,
+        requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, totalTokens: 0, cacheSavedCny: 0,
       });
     }
     const m = byModel.get(mk);
-    const priced = cellTotals(cell);
-    priced.costCny = cellCost(cell, price);
-    addTotals(m, priced);
+    const mp = cellTotals(cell);
+    mp.costCny = cellCost(cell, price);
+    mp.cacheSavedCny = priced.cacheSavedCny;
+    addTotals(m, mp);
     m.credits += cell.credits || 0;
     m.estReq += cell.est_req || 0;
     const p = priceFor(cell.model_resolved || cell.model, cell.rate_key);
@@ -567,9 +631,18 @@ function usageQuery({ startDay, endDay = null, tool = "all", workspace = "all", 
     if (p.estimated || (cell.est_req || 0) > 0) m.costEstimated = true;
   }
 
-  // Hourly needs per-hour rows — separate cheap grouped query (single day only).
+  // Hourly for a single day (no rolling window): per-hour rows — separate
+  // cheap grouped query. The sinceMs path already produced hour-level cells.
   let hourly = [];
-  if (singleDay) {
+  if (byHour && sinceMs) {
+    hourly = [...byHour.entries()]
+      .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      .map(([key, t]) => {
+        const [day, hh] = key.split("\u0000");
+        const hour = Number(hh);
+        return { hour, day, label: `${day.slice(5)} ${hh}:00`, ...t, cacheHitRate: hitRateOf(t), ...timingAverages(t) };
+      });
+  } else if (singleDay) {
     const { where, params } = filterSql({ ...filters, startDay: singleDay, endDay: singleDay });
     const rows = db
       .prepare(
@@ -586,16 +659,16 @@ function usageQuery({ startDay, endDay = null, tool = "all", workspace = "all", 
       const t = cellTotals(cell);
       t.costCny = cellCost(cell, price);
       if (!hourMap.has(cell.hour)) {
-        hourMap.set(cell.hour, { hour: cell.hour, requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, credits: 0, totalTokens: 0 });
+        hourMap.set(cell.hour, { hour: cell.hour, requests: 0, inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0, costCny: 0, credits: 0, totalTokens: 0, cacheSavedCny: 0 });
       }
       addTotals(hourMap.get(cell.hour), t);
     }
-    hourly = [...hourMap.values()].sort((a, b) => a.hour - b.hour);
+    hourly = [...hourMap.values()].sort((a, b) => a.hour - b.hour).map((t) => ({ label: `${String(t.hour).padStart(2, "0")}:00`, ...t }));
   }
 
   // Workspace breakdown (records only — legacy rows carry no workspace).
   if (!workspace || workspace === "all") {
-    const wf = { tool, model, resolved, startDay, endDay };
+    const wf = { tool, model, resolved, startDay, endDay, sinceMs };
     const { where, params } = filterSql(wf);
     const rows = db
       .prepare(
@@ -637,7 +710,7 @@ function usageQuery({ startDay, endDay = null, tool = "all", workspace = "all", 
   const daily = [...byDay.entries()]
     .sort((a, b) => (a[0] < b[0] ? -1 : 1))
     .map(([date, t]) => ({ date, ...t, cacheHitRate: hitRateOf(t), ...timingAverages(t) }));
-  for (const t of [totals, ...byWorkspace.values()]) {
+  for (const t of [totals, ...byWorkspace.values(), ...byTool.values()]) {
     t.cacheHitRate = hitRateOf(t);
   }
   Object.assign(totals, timingAverages(totals));
@@ -666,6 +739,59 @@ function usageQuery({ startDay, endDay = null, tool = "all", workspace = "all", 
     }
   }
 
+  // Per-provider breakdown + continuous-date per-provider daily series for the
+  // usage-homepage chart (zero-filled so day spacing stays linear). Legacy
+  // imports can carry bogus day keys ("1970-01-01") — filter them out and cap
+  // the displayed window at a year so the chart stays renderable.
+  const dayKeys = [...byDay.keys()].filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+  const tools = [...byTool.entries()]
+    .map(([id, row]) => ({ tool: id, ...row }))
+    .sort((a, b) => b.totalTokens - a.totalTokens);
+  const lastDay = endDay || dayKey(Date.now());
+  let dates = continuousDays(startDay || dayKeys[0] || null, lastDay);
+  if (dates.length > 366) dates = dates.slice(-366);
+  const dailyByTool = {
+    dates,
+    totals: dates.map((date) => {
+      const row = byDay.get(date);
+      return { date, totalTokens: row ? row.totalTokens : 0, costCny: row ? row.costCny : 0, requests: row ? row.requests : 0 };
+    }),
+    series: tools.map((t) => ({
+      key: t.tool,
+      values: dates.map((date) => {
+        const row = byToolDay.get(`${t.tool}\u0000${date}`);
+        return row ? row.totalTokens : 0;
+      }),
+      valuesCost: dates.map((date) => {
+        const row = byToolDay.get(`${t.tool}\u0000${date}`);
+        return row ? row.costCny : 0;
+      }),
+    })),
+  };
+  // 24h 滚动窗口的按工具小时序列(与 hourly 的 label 对齐)。
+  let hourlyByTool = null;
+  if (sinceMs) {
+    const labels = hourly.map((h) => h.label);
+    const hourTokens = new Map();
+    const hourCost = new Map();
+    for (const [key, row] of byToolHour) {
+      const [id, day, hh] = key.split("\u0000");
+      const label = `${day.slice(5)} ${hh}:00`;
+      if (!hourTokens.has(id)) hourTokens.set(id, new Map());
+      if (!hourCost.has(id)) hourCost.set(id, new Map());
+      hourTokens.get(id).set(label, row.totalTokens);
+      hourCost.get(id).set(label, row.costCny);
+    }
+    hourlyByTool = {
+      labels,
+      series: [...hourTokens.entries()].map(([key, m]) => ({
+        key,
+        values: labels.map((label) => m.get(label) || 0),
+        valuesCost: labels.map((label) => (hourCost.get(key) || new Map()).get(label) || 0),
+      })),
+    };
+  }
+
   return {
     range: { startDay, endDay, singleDay },
     tool,
@@ -675,6 +801,10 @@ function usageQuery({ startDay, endDay = null, tool = "all", workspace = "all", 
     perRange: perRangeOut,
     daily,
     hourly,
+    dailyByTool,
+    hourlyByTool,
+    tools,
+    sessions: sessionCounts(filters),
     models: [...byModel.values()].map((m) => ({ ...m, cacheHitRate: hitRateOf(m), ...timingAverages(m) })).sort((a, b) => b.totalTokens - a.totalTokens),
     workspaces: [...byWorkspace.values()].sort((a, b) => b.totalTokens - a.totalTokens),
   };

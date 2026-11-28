@@ -108,7 +108,7 @@
   }
 
   body {
-    font-feature-settings: "ss01", "cv01";
+    font-feature-settings: "cv11", "ss01";
     /* Always keep vertical scrollbar track so width never jumps. */
     overflow-y: scroll !important;
     background-image:

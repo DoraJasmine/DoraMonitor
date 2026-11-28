@@ -96,6 +96,7 @@ doramonitor --help                Show all options
 
 ## Features
 
+- **Overview homepage** (T3 Code style): 24h/7/30/90-day windows, cost/token/limits metrics, per-provider ranking (brand icons + cache hit rates), stacked per-provider area chart, cache savings, and tokens-by-type bar.
 - Today, 7-day, 30-day, and all-time usage, model statistics, 7/30-day trends, and 7/30-day or annual heatmaps.
 - Input, output, cache-read, and cache-write tokens with per-model cache hit rates.
 - Official-price links, custom prices, USD/CNY display, and a single internal CNY ledger.

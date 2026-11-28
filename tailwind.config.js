@@ -51,6 +51,7 @@ module.exports = {
       },
       fontFamily: {
         sans: [
+          "Inter",
           "IBM Plex Sans",
           "Segoe UI",
           "PingFang SC",

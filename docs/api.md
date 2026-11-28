@@ -220,7 +220,9 @@ Web 服务每 60 秒采样。5h/7d 标准测算分别有独立锚点：1 小时�
 
 ## 8. GET /api/tools
 
-→ `{ "tools": [ { "id", "label", "color", "creditsOnly", "home", "available", ... } ] }`
+→ `{ "tools": [ { "id", "label", "color", "creditsOnly", "home", "available", ... } ], "devices": [ { "id": "local", "label": "本机" }, { "id": "<对端>", "label": "<对端>", "peer": true } ] }`
+
+`devices`（v1.4.3 新增）为轻量设备元数据（本机 + 已缓存对端），供总览首页的设备筛选条使用，无需拉取重型 `/api/summary`。
 
 ## 9. POST /api/sync
 
@@ -336,9 +338,11 @@ body：`{ "providerId", "apiKey", "baseUrl", "defaultModel }`。
 
 ## 24. GET /api/usage/query（v1.1.0 新增）
 
-行存与同步对端的多维聚合。参数（均可选）：`range`（today/7d/30d/90d/all，默认 30d）、`start`/`end`（`YYYY-MM-DD` 自定义区间，优先于 range）、`day`（单日下钻，等价 start=end 并填充 hourly）、`device`（`local` 默认 / `all` / 具体对端设备名；为单个对端名时仅返回该对端日汇总，不混入本机行存）、`tool`、`workspace`（workspace_key 或 `peer:<hash>`）、`model`（原始模型名精确匹配）、`resolved`（计价身份匹配，同样过滤对端记录）、`perRange=1`（同时返回 today/7d/30d/all 四组 totals）。
+行存与同步对端的多维聚合。参数（均可选）：`range`（today/7d/30d/90d/**24h**/all，默认 30d；`24h` 为滚动最近 24 小时窗口，按记录时间过滤并填充小时序列）、`start`/`end`（`YYYY-MM-DD` 自定义区间，优先于 range）、`day`（单日下钻，等价 start=end 并填充 hourly）、`device`（`local` 默认 / `all` / 具体对端设备名；为单个对端名时仅返回该对端日汇总，不混入本机行存）、`tool`、`workspace`（workspace_key 或 `peer:<hash>`）、`model`（原始模型名精确匹配）、`resolved`（计价身份匹配，同样过滤对端记录）、`perRange=1`（同时返回 today/7d/30d/all 四组 totals）。
 
-响应：`totals`、`perRange?`、`daily[]`、`hourly[]`（仅本机单日）、`models[]`（含 `cacheHitRate`、`cost`）、`workspaces[]`（含 `tools[]` 贡献工具拆分）、`peerMerged?`。金额字段同时提供内部 `costCny` 与展示币种 `cost`。
+响应：`totals`、`perRange?`、`daily[]`、`hourly[]`（本机单日下钻，或 24h 滚动窗口；行含 `hour`/`day?`/`label`）、`dailyByTool`（`{ dates[], totals[], series[] }`——连续日期零填充，`series[].values` 为每工具 token 序列、`valuesCost` 为费用序列）、`hourlyByTool?`（仅 24h 窗口，`{ labels[], series[] }`，与 `hourly` 的 `label` 轴对齐）、`tools[]`（每工具聚合：`tool`/`label`/`color`、token 四分、`cost`、`cacheHitRate`、`cacheSaved`）、`sessions`（`{ total, byTool }`，按工具去重 session id；对端仅请求窗口内有 session 明细）、`models[]`（含 `cacheHitRate`、`cost`、`cacheSaved`）、`workspaces[]`（含 `tools[]` 贡献工具拆分）、`peerMerged?`。金额字段同时提供内部 `costCny` 与展示币种 `cost`；`totals.cacheSaved` 与 `tools[].cacheSaved` 为**缓存节省**（缓存读取 × (输入价 − 缓存价)，查询时按 resolved 计价身份计算，对端请求级记录按 std 档估算）。
+
+多设备口径（`device=all` 或对端）由 `src/usage-merge.js` 合并：对端数据并入 totals/daily/tools/dailyByTool/models/sessions，保证 `totals = Σtools`；24h 窗口内对端请求级记录按本地小时分桶并入 `hourly`/`hourlyByTool`，提供方排行与折线图同口径。
 
 ## 25. GET /api/usage/records（v1.1.0 新增）
 
