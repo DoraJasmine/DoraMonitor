@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { ProviderAreaChart } from "@/components/usage/ProviderAreaChart";
 import { ShareBar } from "@/components/usage/ShareBar";
 import { ProviderMark } from "@/components/usage/ProviderMark";
@@ -272,7 +272,7 @@ export function HomePage({ t, locale, moneyCfg, quotaRefreshSignal }) {
       </div>
 
       {isLimits ? (
-        <LimitsSection t={t} locale={locale} quotaRefreshSignal={quotaRefreshSignal} />
+        <LimitsSection t={t} toolsMeta={toolsMeta} quotaRefreshSignal={quotaRefreshSignal} />
       ) : (
         <div className={cn("space-y-5 transition-opacity duration-200", loading && "pointer-events-none opacity-40")}>
           {/* 大数字 + 提供方排行 */}
@@ -514,37 +514,39 @@ function limitCountdown(targetIso, nowMs) {
   return `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
 }
 
-function LimitWindow({ w, t }) {
+/** t3code 式限额行:3 列网格 [标签+剩余% | 胶囊条(工具色剩余量) | 重置倒计时] */
+function LimitRow({ w, color, t }) {
   const used = Math.round(w.usedPercent);
   const remainingPercent = Math.max(0, Math.min(100, 100 - used));
   const remaining = limitCountdown(w.resetsAt, Date.now());
-  const barColor =
-    remainingPercent <= 20 ? "bg-destructive" : remainingPercent <= 50 ? "bg-amber-500" : "bg-emerald-500";
   const label = w.kind === "session" ? t("quota5h") : w.label || t("quotaWeekly");
   return (
-    <div className="space-y-2 rounded-lg border border-border/60 bg-secondary/20 p-3">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="text-sm font-medium">{label}</span>
-        <span className="num text-sm font-semibold">{remainingPercent}% {t("quotaRemaining")}</span>
-      </div>
+    <Fragment key={w.kind}>
+      <span className="flex min-w-0 items-center gap-2 text-xs">
+        <span className="truncate text-muted-foreground">{label}</span>
+        <span className="num ms-auto shrink-0 font-medium text-foreground">
+          {remainingPercent}% {t("quotaRemaining")}
+        </span>
+      </span>
       <div
-        className="h-2 overflow-hidden rounded-full bg-secondary"
-        role="progressbar"
-        aria-label={label}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={remainingPercent}
+        className="relative h-5 w-full"
+        role="img"
+        aria-label={`${label} ${remainingPercent}% ${t("quotaRemaining")}`}
       >
-        <div className={cn("h-full rounded-full transition-[width] duration-200", barColor)} style={{ width: `${remainingPercent}%` }} />
+        <div className="absolute inset-x-0 inset-y-1 rounded-full bg-muted" />
+        <div
+          className="absolute inset-y-1 left-0 rounded-full transition-[width] duration-200"
+          style={{ width: `${remainingPercent}%`, background: color }}
+        />
       </div>
-      <div className="text-[11px] text-muted-foreground">
-        {w.resetsAt ? fill(t("quotaResetsIn"), { t: remaining || "—" }) : "\u00a0"}
-      </div>
-    </div>
+      <span className="num flex items-center whitespace-nowrap text-xs text-muted-foreground">
+        <span className="ms-auto">{w.resetsAt ? fill(t("quotaResetsIn"), { t: remaining || "—" }) : ""}</span>
+      </span>
+    </Fragment>
   );
 }
 
-function LimitsSection({ t, quotaRefreshSignal }) {
+function LimitsSection({ t, toolsMeta, quotaRefreshSignal }) {
   const [entries, setEntries] = useState(null); // [{tool,titleKey,hintKey,quotas:[{accountKey,label,quota}]}]
   const [error, setError] = useState(null);
   const seq = useRef(0);
@@ -592,23 +594,23 @@ function LimitsSection({ t, quotaRefreshSignal }) {
       <p className="t-body">{t("homeLimitsHint")}</p>
       {error ? <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">{error}</div> : null}
       {!entries ? (
-        <div className="grid gap-4 lg:grid-cols-2" aria-busy="true">
-          {LIMIT_TOOLS.map(({ tool }) => (
-            <Card key={tool} aria-busy="true">
-              <CardContent className="p-5">
-                <div className="h-28 animate-pulse rounded-lg bg-secondary/30" />
-              </CardContent>
-            </Card>
-          ))}
-        </div>
+        <Card aria-busy="true">
+          <CardContent className="p-5">
+            <div className="h-32 animate-pulse rounded-lg bg-secondary/30" />
+          </CardContent>
+        </Card>
       ) : (
-        <div className="grid gap-4 lg:grid-cols-2">
-          {entries.map(({ tool, titleKey, hintKey, quotas }) => {
-            const usable = quotas.filter((q) => q.quota);
-            return (
-              <Card key={tool}>
-                <CardContent className="space-y-3 p-5">
-                  <div className="flex items-center justify-between gap-2">
+        <Card>
+          <CardContent className="p-5">
+            {entries.map(({ tool, titleKey, hintKey, quotas }, idx) => {
+              const usable = quotas.filter((q) => q.quota);
+              const color = (toolsMeta?.tools || []).find((x) => x.id === tool)?.color || "#94a3b8";
+              return (
+                <div
+                  key={tool}
+                  className={cn("space-y-3", idx > 0 && "mt-5 border-t border-border/60 pt-5")}
+                >
+                  <div className="flex items-center justify-between gap-3">
                     <span className="flex items-center gap-2">
                       <ProviderMark tool={tool} size={16} />
                       <span className="t-strong">{t(titleKey)}</span>
@@ -627,20 +629,18 @@ function LimitsSection({ t, quotaRefreshSignal }) {
                           ? `HTTP ${quota.reason.slice(5)}`
                           : quota?.reason || "—";
                       return (
-                        <div key={accountKey || "default"} className="space-y-2">
-                          {usable.length > 1 && label ? (
-                            <div className="t-caption">{label}</div>
-                          ) : null}
+                        <div key={accountKey || "default"} className="space-y-1.5">
+                          {usable.length > 1 && label ? <div className="t-caption">{label}</div> : null}
                           {quota && !quota.available ? (
                             <div className="py-1 text-sm text-muted-foreground">
                               {fill(t("quotaUnavailable"), { reason: reasonText })}
                             </div>
                           ) : windows.length ? (
-                            <div className="grid gap-3 sm:grid-cols-2">
+                            <div className="grid grid-cols-[10rem_minmax(0,1fr)_auto] gap-x-4 gap-y-1.5">
                               {[...windows]
                                 .sort((a, b) => (a.kind === "session" ? 0 : 1) - (b.kind === "session" ? 0 : 1))
                                 .map((w) => (
-                                  <LimitWindow key={w.kind} w={w} t={t} />
+                                  <LimitRow key={w.kind} w={w} color={color} t={t} />
                                 ))}
                             </div>
                           ) : null}
@@ -648,11 +648,11 @@ function LimitsSection({ t, quotaRefreshSignal }) {
                       );
                     })
                   )}
-                </CardContent>
-              </Card>
-            );
-          })}
-        </div>
+                </div>
+              );
+            })}
+          </CardContent>
+        </Card>
       )}
     </div>
   );
